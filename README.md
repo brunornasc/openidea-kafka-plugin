@@ -90,26 +90,32 @@ and point the optional script capabilities at its `bin/` scripts.
 
 ### 1. Connections / servers
 
-- Unlimited profiles in `host::storage` (`kafka:profiles`): id, name,
-  bootstrap servers (`host:port[,host:port]`, validated), security protocol,
-  SASL mechanism, username, TLS paths, client properties file, inline JAAS
-  config and extra properties. Multiple environments coexist; the active one
-  is in `kafka:active`.
+- Unlimited profiles in `host::storage` (`kafka:profiles`): id, optional name
+  (falls back to the cluster host), bootstrap servers
+  (`host:port[,host:port]`, validated), security protocol, SASL mechanism,
+  username, truststore/keystore path, password and truststore type, per-profile
+  request timeout, client properties file, inline JAAS config and extra
+  properties. Multiple environments coexist; the active one is in
+  `kafka:active`.
 - Security: `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT`, `SASL_SSL` with `PLAIN`,
   `SCRAM-SHA-256` or `SCRAM-SHA-512`. The **Security protocol** and **SASL
   mechanism** chosen in the form go into the generated client properties file
   passed with `--command-config` (plus `-X` for `kcat`). TLS: CA/certificate/key
-  (PEM, for `kcat`) and truststore/keystore (JKS, for the Java tools), also
-  forwarded as client properties. Admin commands (`TopicCommand`,
+  (PEM, for `kcat`) and truststore/keystore (JKS, PKCS12 or PEM for the Java
+  tools) with their passwords, also forwarded as client properties
+  (`ssl.truststore.*`, `ssl.keystore.*`). Passwords are only written to the
+  private properties file, never to `argv`. Admin commands (`TopicCommand`,
   `ConsumerGroupCommand`, `GetOffsetShell`, `BrokerApiVersionsCommand`,
   `MetadataQuorumCommand`) do **not** accept `--command-property`; only
   `ConsoleConsumer`/`ConsoleProducer` do.
-- `request.timeout.ms` and `default.api.timeout.ms` default to the **Client
-  timeout (ms)** setting (5000 ms). Any matching entry in **Extra properties**
-  or in an explicit **Client properties file** takes precedence.
+- **Request timeout (ms)** is per profile (default 5000): it fills
+  `request.timeout.ms` and `default.api.timeout.ms`. A profile saved before
+  this field existed falls back to the global **Read timeout (ms)** setting.
+  Any matching entry in **Extra properties** or in an explicit **Client
+  properties file** takes precedence.
 - **Credentials for SASL**: either point **Client properties file** at your
-  own `.properties` file (recommended for real credentials), or paste the whole
-  `sasl.jaas.config` into **SASL JAAS config (inline, dev only)**. The inline
+  own `.properties` file (it is only referenced by path), or paste the whole
+  `sasl.jaas.config` into **SASL JAAS config**. The inline
   value is written to an owner-only file in the plugin's private directory and
   only that path is passed to the Java process — it never appears in `argv` or
   in process output. Multiline JAAS is folded into one properties line and
@@ -205,8 +211,10 @@ and point the optional script capabilities at its `bin/` scripts.
 - **Secrets**: the user's `.properties` file is referenced by path only
   (never read); sensitive keys (`password`/`secret`/`token`/`jaas`) are
   rejected in **Extra properties**; process output is redacted and secrets
-  never enter `argv`. The optional inline JAAS field is for development: its
-  value is stored in plain text with the connection.
+  never enter `argv`. Truststore/keystore passwords and the inline JAAS field
+  are stored with the connection and written only to the private client
+  properties file passed to the CLI. A **Client properties file** can keep
+  credentials outside the plugin.
 - Status-bar item and *Tools* menu entries.
 
 ---
@@ -363,6 +371,11 @@ makes the formatter decode the bytes explicitly.
 
 ## Recent changes
 
+- The connection form follows the KafkaLytic-style fields: **Cluster host**,
+  optional **Cluster name**, **Truststore path/password/type**, **Keystore
+  path/password**, per-profile **Request timeout (ms)** (default 5000),
+  **Security protocol**, **SASL mechanism** and **SASL JAAS config**. The name
+  is optional (it falls back to the cluster host).
 - **Command log** is a left-aligned `Command` / `Status` / `Response` table.
   Actions started in the Messages page now log readable entries such as
   `consume pedidos` and `publish pedidos`, alongside the underlying Java

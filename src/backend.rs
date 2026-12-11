@@ -551,7 +551,13 @@ fn client_props(c: &Connection, tool: Tool, modern: bool) -> Result<Vec<String>,
     };
     if !property_flag.is_empty() {
         // Extra properties in the connection win over the global setting.
-        let mut props = c.java_properties();
+        // Senhas (truststore/keystore) já vão no arquivo de `--command-config`:
+        // nunca as repetimos em `argv`.
+        let mut props: Vec<(String, String)> = c
+            .java_properties()
+            .into_iter()
+            .filter(|(key, _)| !config::is_secret_key(key))
+            .collect();
         for (key, value) in configured_serde(tool) {
             if !props.iter().any(|(k, _)| k == &key) {
                 props.push((key, value));

@@ -1,11 +1,13 @@
 //! Perfis de conexão, preferências e estado persistente do plugin.
 //!
-//! O WASM não tem sockets TCP e o host não devolve o valor de um segredo:
-//! portanto **o plugin nunca armazena senhas**. Credenciais SASL/SSL ficam num
+//! O WASM não tem sockets TCP e o host não devolve o valor de um segredo.
+//! Senhas informadas no formulário (truststore/keystore, JAAS inline) ficam no
+//! armazenamento do plugin em texto simples e são escritas apenas no arquivo
+//! `.properties` privado passado como `--command-config`, nunca em `argv`. Um
 //! arquivo `.properties` do usuário (fora do plugin), referenciado por caminho,
-//! e são passadas aos scripts como `--command-config`. Propriedades extras com
-//! nomes sensíveis são recusadas e qualquer saída de erro é redigida antes de
-//! ser mostrada ou registrada.
+//! também pode ser usado. Propriedades extras com nomes sensíveis são
+//! recusadas e qualquer saída de erro é redigida antes de ser mostrada ou
+//! registrada.
 
 use crate::formats;
 use crate::i18n;
@@ -28,8 +30,10 @@ pub const ACKED_KEY: &str = "kafka:acked-messages";
 
 pub const SECURITY_PROTOCOLS: [&str; 4] = ["PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"];
 pub const SASL_MECHANISMS: [&str; 4] = ["", "PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"];
+pub const TRUSTSTORE_TYPES: [&str; 3] = ["JKS", "PKCS12", "PEM"];
 
-/// Uma conexão com um cluster. Nenhum campo contém segredo.
+/// Uma conexão com um cluster. Senhas de truststore/keystore são opcionais e
+/// ficam no armazenamento do plugin, nunca em `argv`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Connection {
@@ -55,7 +59,17 @@ pub struct Connection {
     pub tls_cert: String,
     pub tls_key: String,
     pub tls_truststore: String,
+    /// Senha do truststore. Fica salva em texto simples junto com o perfil (o
+    /// sandbox não tem API para ler segredos de volta) e é escrita apenas no
+    /// arquivo de propriedades privado passado à CLI, nunca em `argv`.
+    pub tls_truststore_password: String,
+    /// Tipo do truststore (`JKS`, `PKCS12` ou `PEM`); vazio usa o padrão do Kafka.
+    pub tls_truststore_type: String,
     pub tls_keystore: String,
+    /// Senha do keystore, com o mesmo tratamento da senha do truststore.
+    pub tls_keystore_password: String,
+    /// `request.timeout.ms` deste perfil, em ms. Vazio usa a configuração global.
+    pub request_timeout_ms: String,
     /// Propriedades de cliente não sensíveis, no formato `chave=valor`.
     pub extra_properties: Vec<String>,
 }
@@ -67,6 +81,7 @@ impl Connection {
             name: name.into(),
             bootstrap_servers: String::new(),
             security_protocol: "PLAINTEXT".into(),
+            request_timeout_ms: "5000".into(),
             ..Self::default()
         }
     }
@@ -111,8 +126,29 @@ impl Connection {
             )
             .into());
         }
+        if !self.tls_truststore_type.is_empty()
+            && !TRUSTSTORE_TYPES.contains(&self.tls_truststore_type.as_str())
+        {
+            return Err(i18n::tf(
+                "Invalid truststore type {type}. Use JKS, PKCS12 or PEM.",
+                &[("type", self.tls_truststore_type.as_str())],
+            )
+            .into());
+        }
+        let timeout = self.request_timeout_ms.trim();
+        if !timeout.is_empty()
+            && !timeout
+                .parse::<u32>()
+                .is_ok_and(|ms| (500..=120_000).contains(&ms))
+        {
+            return Err(i18n::tf(
+                "Invalid request timeout {value} ms. Use a value between 500 and 120000.",
+                &[("value", timeout)],
+            )
+            .into());
+        }
         for prop in &self.extra_properties {
-            let (key, value) = split_property(prop)?;
+            let (key, _) = split_property(prop)?;
             if is_secret_key(&key) {
                 return Err(i18n::tf(
                     "Sensitive properties ({key}) are not accepted: put them in the client properties file.",
@@ -120,11 +156,8 @@ impl Connection {
                 )
                 .into());
             }
-            if value.is_empty() {
-                return Err(
-                    i18n::tf("The property {key} has no value.", &[("key", key.as_str())]).into(),
-                );
-            }
+            // Um valor vazio é intencional em algumas propriedades do Kafka
+            // (`ssl.endpoint.identification.algorithm=`, por exemplo).
         }
         Ok(())
     }
@@ -135,6 +168,24 @@ impl Connection {
             .iter()
             .filter_map(|p| split_property(p).ok())
             .collect()
+    }
+
+    /// Timeout de request deste perfil; vazio (perfil antigo) usa o global.
+    pub fn request_timeout(&self) -> u32 {
+        self.request_timeout_ms
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| timeout_ms())
+    }
+
+    /// Nome para exibir/listar: o informado ou, quando opcional e vazio, o host.
+    pub fn display_name(&self) -> String {
+        let name = self.name.trim();
+        if !name.is_empty() {
+            name.to_owned()
+        } else {
+            self.bootstrap_servers.trim().to_owned()
+        }
     }
 
     pub fn apply_field(&mut self, key: &str, value: &str) {
@@ -151,7 +202,11 @@ impl Connection {
             "tls_cert" => self.tls_cert = value.into(),
             "tls_key" => self.tls_key = value.into(),
             "tls_truststore" => self.tls_truststore = value.into(),
+            "tls_truststore_password" => self.tls_truststore_password = value.into(),
+            "tls_truststore_type" => self.tls_truststore_type = value.into(),
             "tls_keystore" => self.tls_keystore = value.into(),
+            "tls_keystore_password" => self.tls_keystore_password = value.into(),
+            "request_timeout_ms" => self.request_timeout_ms = value.into(),
             "extra_properties" => {
                 self.extra_properties = value
                     .lines()
@@ -174,8 +229,26 @@ impl Connection {
                 self.tls_truststore.clone(),
             ));
         }
+        if !self.tls_truststore_password.is_empty() {
+            out.push((
+                "ssl.truststore.password".into(),
+                self.tls_truststore_password.clone(),
+            ));
+        }
+        if !self.tls_truststore_type.is_empty() {
+            out.push((
+                "ssl.truststore.type".into(),
+                self.tls_truststore_type.clone(),
+            ));
+        }
         if !self.tls_keystore.is_empty() {
             out.push(("ssl.keystore.location".into(), self.tls_keystore.clone()));
+        }
+        if !self.tls_keystore_password.is_empty() {
+            out.push((
+                "ssl.keystore.password".into(),
+                self.tls_keystore_password.clone(),
+            ));
         }
         if self.security_protocol != "PLAINTEXT" {
             out.push(("security.protocol".into(), self.security_protocol.clone()));
@@ -185,7 +258,7 @@ impl Connection {
         }
         // Falha rápido quando o broker não responde, em vez de deixar a JVM
         // presa até o limite do task do host.
-        let timeout = timeout_ms().to_string();
+        let timeout = self.request_timeout().to_string();
         let extras = self.extra_pairs();
         let has = |key: &str| extras.iter().any(|(k, _)| k == key);
         if !has("request.timeout.ms") {
@@ -1014,7 +1087,10 @@ mod tests {
         c.client_properties = "/etc/kafka/client.properties".into();
         c.tls_ca = "/etc/kafka/ca.pem".into();
         c.tls_truststore = "/etc/kafka/truststore.jks".into();
+        c.tls_truststore_password = "trust-pass".into();
+        c.tls_truststore_type = "PKCS12".into();
         c.tls_keystore = "/etc/kafka/keystore.jks".into();
+        c.tls_keystore_password = "key-pass".into();
         c.extra_properties = vec!["request.timeout.ms=10000".into()];
         c.validate().unwrap();
 
@@ -1023,13 +1099,18 @@ mod tests {
             "ssl.truststore.location".into(),
             "/etc/kafka/truststore.jks".into()
         )));
+        assert!(java.contains(&("ssl.truststore.password".into(), "trust-pass".into())));
+        assert!(java.contains(&("ssl.truststore.type".into(), "PKCS12".into())));
         assert!(java.contains(&(
             "ssl.keystore.location".into(),
             "/etc/kafka/keystore.jks".into()
         )));
+        assert!(java.contains(&("ssl.keystore.password".into(), "key-pass".into())));
         assert!(java.contains(&("security.protocol".into(), "SASL_SSL".into())));
         assert!(java.contains(&("sasl.mechanism".into(), "SCRAM-SHA-256".into())));
         assert!(java.contains(&("request.timeout.ms".into(), "10000".into())));
+        assert!(!c.security_summary().contains("trust-pass"));
+        assert!(!c.security_summary().contains("key-pass"));
 
         let kcat = c.kcat_properties();
         assert!(kcat.contains(&("security.protocol".into(), "SASL_SSL".into())));
@@ -1055,6 +1136,52 @@ mod tests {
             "/etc/kafka/truststore.jks".into()
         )));
         assert!(!java.iter().any(|(k, _)| k == "sasl.mechanism"));
+    }
+
+    #[test]
+    fn request_timeout_defaults_to_5000_and_can_be_overridden_per_profile() {
+        let host = crate::mock_host();
+        let mut c = Connection::new("t", "T");
+        assert_eq!(c.request_timeout(), 5000);
+        c.request_timeout_ms = "12000".into();
+        let java = c.java_properties();
+        assert!(java.contains(&("request.timeout.ms".into(), "12000".into())));
+        assert!(java.contains(&("default.api.timeout.ms".into(), "12000".into())));
+
+        host.set_setting("timeoutMs", "7000");
+        c.request_timeout_ms.clear();
+        assert_eq!(c.request_timeout(), 7000);
+
+        c.bootstrap_servers = "localhost:9092".into();
+        c.request_timeout_ms = "100".into();
+        assert!(c.validate().is_err(), "timeout fora da faixa");
+        c.request_timeout_ms = "abc".into();
+        assert!(c.validate().is_err(), "timeout não numérico");
+    }
+
+    #[test]
+    fn extra_properties_may_be_empty_on_purpose() {
+        let _host = crate::mock_host();
+        let mut c = Connection::new("local", "Local");
+        c.bootstrap_servers = "localhost:9092".into();
+        // Desliga a verificação de hostname: o valor vazio é intencional.
+        c.extra_properties = vec!["ssl.endpoint.identification.algorithm=".into()];
+        c.validate().unwrap();
+        assert!(c.java_properties().contains(&(
+            "ssl.endpoint.identification.algorithm".into(),
+            String::new()
+        )));
+    }
+
+    #[test]
+    fn truststore_type_is_validated() {
+        let _host = crate::mock_host();
+        let mut c = Connection::new("t", "T");
+        c.bootstrap_servers = "localhost:9092".into();
+        c.tls_truststore_type = "PEM".into();
+        c.validate().unwrap();
+        c.tls_truststore_type = "DES".into();
+        assert!(c.validate().is_err());
     }
 
     #[test]

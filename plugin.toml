@@ -1,10 +1,10 @@
 id = "brunornasc.kafka"
 name = "Kafka"
-version = "0.1.0"
+version = "0.1.1"
 description = "Explore Apache Kafka clusters from OpenIDEA: connections, topics, partitions, brokers, consumer groups, live message consumption and publishing."
 authors = ["Bruno Rodrigues <brunornasc@gmail.com>"]
 license = "Apache-2.0"
-change-notes = "0.1.0 — first release: connection profiles, Apache Kafka CLI download/install, topics, partitions, brokers, consumer groups, message consumption and publishing."
+change-notes = "0.1.1 — connection form with KafkaLytic-style fields (cluster host, optional name, truststore/keystore path, password and type, request timeout) and empty-valued extra properties allowed."
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.15"

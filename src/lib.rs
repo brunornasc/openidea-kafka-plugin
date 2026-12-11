@@ -130,6 +130,17 @@ impl Kafka {
         })
     }
 
+    /// Completa o rascunho antes de testar/salvar: o nome do cluster é
+    /// opcional (cai para o host) e o id é derivado dele quando ausente.
+    fn prepare_draft(profile: &mut Connection) {
+        if profile.name.trim().is_empty() {
+            profile.name = profile.bootstrap_servers.trim().to_owned();
+        }
+        if profile.id.is_empty() {
+            profile.id = config::new_id(&profile.name);
+        }
+    }
+
     /// Testa um perfil (salvo ou rascunho) e devolve o texto do resultado.
     fn tested_connection_text(&self, profile: &Connection) -> Result<String, Error> {
         let count = backend::test_connection(profile)?;
@@ -384,9 +395,7 @@ impl Kafka {
                         "No connection is being edited. Use 'Kafka: New Connection.'",
                     ))
                 })?;
-                if profile.id.is_empty() {
-                    profile.id = config::new_id(&profile.name);
-                }
+                Self::prepare_draft(&mut profile);
                 let text = self.tested_connection_text(&profile)?;
                 host::notify(NotificationLevel::Info, "Kafka", &text);
                 Ok(Some(text))
@@ -425,9 +434,7 @@ impl Kafka {
                 let mut profile = self.draft.clone().ok_or_else(|| {
                     i18n::t("No connection is being edited. Use 'Kafka: New Connection'.")
                 })?;
-                if profile.id.is_empty() {
-                    profile.id = config::new_id(&profile.name);
-                }
+                Self::prepare_draft(&mut profile);
                 // Testa antes de salvar, como pedido nos requisitos.
                 let count = backend::test_connection(&profile)?;
                 config::upsert(profile.clone())?;
@@ -967,7 +974,7 @@ impl Kafka {
             items.push(
                 TreeItem::new(
                     &key,
-                    &format!("{} {}", if is_active { "●" } else { "○" }, p.name),
+                    &format!("{} {}", if is_active { "●" } else { "○" }, p.display_name()),
                 )
                 .icon("server")
                 .detail(&p.bootstrap_servers)
@@ -1279,12 +1286,22 @@ impl Kafka {
                 current.into(),
             )
         };
+        let timeout_value = if draft.request_timeout_ms.trim().is_empty() {
+            config::timeout_ms().to_string()
+        } else {
+            draft.request_timeout_ms.clone()
+        };
+        let truststore_type = if draft.tls_truststore_type.is_empty() {
+            "JKS".to_owned()
+        } else {
+            draft.tls_truststore_type.clone()
+        };
         let fields = vec![
             Field::new(
                 "info",
                 "Connections",
                 FieldValue::label(&i18n::tf(
-                    "{count} profile(s) · active: {active}. The plugin never stores passwords.",
+                    "{count} profile(s) · active: {active}.",
                     &[
                         ("count", &config::load_profiles().len().to_string()),
                         (
@@ -1295,14 +1312,44 @@ impl Kafka {
                 )),
             ),
             Field::new(
+                "bootstrap_servers",
+                "Cluster host (host:port, …)",
+                FieldValue::Text(draft.bootstrap_servers.clone()),
+            ),
+            Field::new(
                 "name",
-                "Connection name",
+                "Cluster name (optional)",
                 FieldValue::Text(draft.name.clone()),
             ),
             Field::new(
-                "bootstrap_servers",
-                "Bootstrap servers (host:port, …)",
-                FieldValue::Text(draft.bootstrap_servers.clone()),
+                "tls_truststore",
+                "Truststore path",
+                FieldValue::Text(draft.tls_truststore.clone()),
+            ),
+            Field::new(
+                "tls_truststore_password",
+                "Truststore password",
+                FieldValue::Text(draft.tls_truststore_password.clone()),
+            ),
+            Field::new(
+                "request_timeout_ms",
+                "Request timeout (ms)",
+                FieldValue::Text(timeout_value),
+            ),
+            Field::new(
+                "tls_keystore",
+                "Keystore path",
+                FieldValue::Text(draft.tls_keystore.clone()),
+            ),
+            Field::new(
+                "tls_keystore_password",
+                "Keystore password",
+                FieldValue::Text(draft.tls_keystore_password.clone()),
+            ),
+            Field::new(
+                "tls_truststore_type",
+                "Truststore type",
+                choice(&config::TRUSTSTORE_TYPES, &truststore_type),
             ),
             Field::new(
                 "security_protocol",
@@ -1315,6 +1362,11 @@ impl Kafka {
                 choice(&config::SASL_MECHANISMS, &draft.sasl_mechanism),
             ),
             Field::new(
+                "sasl_jaas_config",
+                "SASL JAAS config",
+                FieldValue::Multiline(draft.sasl_jaas_config.clone()),
+            ),
+            Field::new(
                 "sasl_username",
                 "SASL username (optional)",
                 FieldValue::Text(draft.sasl_username.clone()),
@@ -1325,18 +1377,13 @@ impl Kafka {
                 FieldValue::Text(draft.client_properties.clone()),
             ),
             Field::new(
-                "sasl_jaas_config",
-                "SASL JAAS config (inline, dev only)",
-                FieldValue::Multiline(draft.sasl_jaas_config.clone()),
-            ),
-            Field::new(
                 "kcat_config",
                 "kcat config file (optional)",
                 FieldValue::Text(draft.kcat_config.clone()),
             ),
             Field::new(
                 "tls_ca",
-                "TLS: CA / truststore",
+                "TLS: CA file (PEM, kcat)",
                 FieldValue::Text(draft.tls_ca.clone()),
             ),
             Field::new(
@@ -1350,16 +1397,6 @@ impl Kafka {
                 FieldValue::Text(draft.tls_key.clone()),
             ),
             Field::new(
-                "tls_truststore",
-                "Java: truststore (JKS)",
-                FieldValue::Text(draft.tls_truststore.clone()),
-            ),
-            Field::new(
-                "tls_keystore",
-                "Java: keystore (JKS)",
-                FieldValue::Text(draft.tls_keystore.clone()),
-            ),
-            Field::new(
                 "extra_properties",
                 "Extra properties (key=value, one per line)",
                 FieldValue::Multiline(draft.extra_properties.join("\n")),
@@ -1368,7 +1405,7 @@ impl Kafka {
                 "security",
                 "Security",
                 FieldValue::label(&i18n::t(
-                    "For development, paste sasl.jaas.config in the field above: it is saved in plain text with the connection and written to a private file for the CLI. A client properties file keeps credentials outside the plugin. Sensitive keys in Extra properties are rejected.",
+                    "Truststore/keystore passwords and inline JAAS are stored with the connection and written to the private properties file passed to the CLI; they never appear on the command line. Sensitive keys in Extra properties are rejected.",
                 )),
             ),
         ];
@@ -2633,7 +2670,7 @@ mod tests {
     }
 
     #[test]
-    fn connections_form_never_exposes_a_password_field() {
+    fn connections_form_exposes_the_kafkalytic_style_fields() {
         let host = host_with_cluster();
         active_connection(&host);
         let plugin = Kafka::default();
@@ -2641,10 +2678,22 @@ mod tests {
         let Body::Form(fields) = view.body else {
             panic!("expected form")
         };
-        assert!(fields.iter().all(|f| !f.key.contains("password")));
+        for key in [
+            "bootstrap_servers",
+            "name",
+            "tls_truststore",
+            "tls_truststore_password",
+            "request_timeout_ms",
+            "tls_keystore",
+            "tls_keystore_password",
+            "tls_truststore_type",
+            "security_protocol",
+            "sasl_mechanism",
+            "sasl_jaas_config",
+        ] {
+            assert!(fields.iter().any(|f| f.key == key), "missing field {key}");
+        }
         assert!(fields.iter().any(|f| f.key == "client_properties"));
-        assert!(fields.iter().any(|f| f.key == "sasl_jaas_config"));
-        assert!(fields.iter().any(|f| f.key == "security_protocol"));
         assert!(view.toolbar.iter().any(|b| b.id == "connection-test-draft"));
     }
 
