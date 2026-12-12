@@ -471,6 +471,41 @@ fn one_line_jaas(text: &str) -> String {
     out
 }
 
+/// Escapa uma chave ou valor como o `java.util.Properties.load` lê de volta.
+/// O CLI do Kafka carrega o arquivo como ISO-8859-1 (`Utils.loadProps`), então
+/// texto não-ASCII vira `\uXXXX`; barras invertidas (`C:\tls` → `C:\\tls`,
+/// `pa\ss` → `pa\\ss`), caracteres de controle e (em valores) espaços iniciais
+/// também são escapados. Chaves escapam ainda `=`, `:`, `#`, `!` e espaços.
+fn escape_property(text: &str, key: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut leading = true;
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{c}' => out.push_str("\\f"),
+            ' ' if key || leading => out.push_str("\\ "),
+            '=' | ':' | '#' | '!' if key => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c if c.is_ascii() && !c.is_control() => out.push(c),
+            c => {
+                // Lido como ISO-8859-1: o resto precisa ser escape unicode
+                // (pares surrogados para caracteres fora do BMP).
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+        leading = leading && ch.is_whitespace();
+    }
+    out
+}
+
 /// Caminho do `--command-config`: o arquivo do usuário, ou um arquivo no
 /// diretório privado do plugin com todas as propriedades não sensíveis do
 /// formulário (protocolo SSL/SASL, truststore, timeouts, extras) e, quando
@@ -485,9 +520,17 @@ fn properties_path(c: &Connection) -> Result<Option<String>, Error> {
     let mut lines: Vec<String> = c
         .java_properties()
         .into_iter()
-        .map(|(key, value)| format!("{key}={value}"))
+        .map(|(key, value)| {
+            format!(
+                "{}={}",
+                escape_property(&key, true),
+                escape_property(&value, false)
+            )
+        })
         .collect();
     if !c.sasl_jaas_config.trim().is_empty() {
+        // `one_line_jaas` já dobra as linhas e escapa as barras invertidas:
+        // não passar de novo pelo escaping.
         lines.push(format!(
             "sasl.jaas.config={}",
             one_line_jaas(&c.sasl_jaas_config)
@@ -1639,6 +1682,118 @@ mod tests {
             body.contains("ssl.truststore.location=/etc/kafka/truststore.jks"),
             "{body}"
         );
+    }
+
+    #[test]
+    fn property_escaping_covers_keys_values_and_controls() {
+        assert_eq!(
+            escape_property(r"C:\tls\client.jks", false),
+            r"C:\\tls\\client.jks"
+        );
+        assert_eq!(escape_property(r"pa\ss", false), r"pa\\ss");
+        // Leading value whitespace is stripped by Properties.load unless escaped.
+        assert_eq!(escape_property("  padded", false), r"\ \ padded");
+        assert_eq!(escape_property("a\tb\nc", false), r"a\tb\nc");
+        // Keys also escape separators, comments and every space.
+        assert_eq!(escape_property("my key:=#!", true), r"my\ key\:\=\#\!");
+        // Non-ASCII is read as ISO-8859-1: unicode escapes, surrogates included.
+        assert_eq!(escape_property("josé 😀", false), r"jos\u00e9 \ud83d\ude00");
+    }
+
+    /// Runs a tiny Java probe that loads a properties file with
+    /// `Properties.load(InputStream)` (what Kafka's `Utils.loadProps` does)
+    /// and prints `key=<hex of the UTF-8 value>` per line. `None` when this
+    /// machine has no `java`.
+    fn read_with_java_properties(body: &str) -> Option<Vec<(String, String)>> {
+        let dir = std::env::temp_dir();
+        let tag = std::process::id();
+        let props = dir.join(format!("openidea-props-{tag}.properties"));
+        let probe = dir.join(format!("OpenideaProps{tag}.java"));
+        std::fs::write(&props, body).unwrap();
+        std::fs::write(
+            &probe,
+            r#"import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.util.Properties;
+import java.util.TreeSet;
+
+public class OpenideaProps {
+    public static void main(String[] args) throws Exception {
+        Properties p = new Properties();
+        try (InputStream in = Files.newInputStream(Paths.get(args[0]))) {
+            p.load(in);
+        }
+        for (String k : new TreeSet<>(p.stringPropertyNames())) {
+            StringBuilder hex = new StringBuilder();
+            for (byte b : p.getProperty(k).getBytes("UTF-8")) {
+                hex.append(String.format("%02x", b & 0xff));
+            }
+            System.out.println(k + "=" + hex);
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new("java")
+            .arg(&probe)
+            .arg(&props)
+            .output();
+        let _ = std::fs::remove_file(&probe);
+        let _ = std::fs::remove_file(&props);
+        let out = out.ok()?;
+        assert!(
+            out.status.success(),
+            "the Java probe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        Some(
+            stdout
+                .lines()
+                .map(|line| {
+                    let (key, hex) = line.split_once('=').unwrap();
+                    let bytes: Vec<u8> = (0..hex.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                        .collect();
+                    (key.to_owned(), String::from_utf8(bytes).unwrap())
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn generated_properties_round_trip_through_the_java_reader() {
+        let host = crate::mock_host();
+        let mut c = connection();
+        c.security_protocol = "SSL".into();
+        // Ordinary Windows separators and a password with a backslash.
+        c.tls_truststore = r"C:\tls\client.jks".into();
+        c.tls_truststore_password = r"pa\ss".into();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let capture = seen.clone();
+        host.on_process(TOPICS, move |args, _| {
+            let i = args.iter().position(|a| a == "--command-config").unwrap();
+            *capture.borrow_mut() = args[i + 1].clone();
+            ok("t\n")
+        });
+        test_connection(&c).unwrap();
+        let body = host::fs::read_file(&seen.borrow()).unwrap();
+        let Some(properties) = read_with_java_properties(&body) else {
+            eprintln!("java not found; skipping the real properties reader");
+            return;
+        };
+        let get = |key: &str| {
+            properties
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or_else(|| panic!("{key} missing from {properties:?}"))
+        };
+        assert_eq!(get("ssl.truststore.location"), r"C:\tls\client.jks");
+        assert_eq!(get("ssl.truststore.password"), r"pa\ss");
     }
 
     #[test]
